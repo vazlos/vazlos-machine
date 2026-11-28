@@ -1,0 +1,8 @@
+# Theme matched to vazlos.com: ink background, cream text, gold accent.
+[theme]
+base = "dark"
+primaryColor = "#D8A24E"
+backgroundColor = "#0D1B23"
+secondaryBackgroundColor = "#11212B"
+textColor = "#ECE5D8"
+font = "sans serif"

@@ -1,0 +1,19 @@
+# Secrets - never commit the real key (config.toml and secrets.toml.example DO ship)
+.streamlit/secrets.toml
+
+# Internal build log - stays local, out of the deployed repo
+DEVELOPMENT.md
+
+# Local dev config and generated data (app regenerates its data in-memory)
+.claude/
+data/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# OS / editor
+.DS_Store
+Thumbs.db

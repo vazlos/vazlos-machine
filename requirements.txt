@@ -1,0 +1,10 @@
+# REGART dependencies
+# Phase 1 (forecasting core): numpy, pandas, scikit-learn, streamlit
+# Phase 2+ (AI layer): anthropic
+numpy>=2.0
+pandas>=2.1
+scipy>=1.13
+scikit-learn>=1.4
+altair>=5.0
+streamlit>=1.30
+anthropic>=2.0
