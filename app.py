@@ -16,6 +16,7 @@ import streamlit as st
 import data_gen
 import model as M
 import financials as F
+import scenario as SC
 import ai as AI
 
 
@@ -156,13 +157,27 @@ def reset_scenario():
     st.session_state["horizon"] = DEF_HORIZON
     st.session_state["mkt"] = recent_mkt
     st.session_state["price"] = default_price
+    st.session_state["logo_churn"] = 1.5
+    st.session_state["rev_churn"] = 1.0
+    st.session_state["expansion"] = 1.5
     st.session_state.baseline = None
 
 
 horizon = st.sidebar.slider("Forecast horizon (months)", 3, 24, DEF_HORIZON, key="horizon")
 mkt = st.sidebar.slider("Monthly marketing spend ($)", 30_000, 90_000, recent_mkt, step=1_000, key="mkt")
 price = st.sidebar.slider("Average price / ARPU ($)", 44.0, 62.0, default_price, step=0.5, key="price")
-st.sidebar.caption("Move a lever; the forecast and the financials update together.")
+
+st.sidebar.markdown("**Retention** &nbsp;<span style='color:#87929A;font-size:.8em'>— now feeds revenue</span>",
+                    unsafe_allow_html=True)
+logo_churn = st.sidebar.slider("Monthly logo churn (%)", 0.0, 5.0, 1.5, step=0.1, key="logo_churn",
+                               help="Share of customers that leave each month.") / 100
+rev_churn = st.sidebar.slider("Monthly gross $ churn (%)", 0.0, 5.0, 1.0, step=0.1, key="rev_churn",
+                              help="Revenue lost each month from the existing base. Now compounds against "
+                                   "the revenue forecast, not just the SaaS metrics.") / 100
+expansion = st.sidebar.slider("Monthly expansion (%)", 0.0, 5.0, 1.5, step=0.1, key="expansion",
+                              help="Upsell / seat growth each month on the existing base. Also feeds revenue.") / 100
+st.sidebar.caption("Move a lever; the forecast, the financials, and the unit economics update together. "
+                   "Net churn (churn − expansion) compounds against the revenue base over the horizon.")
 st.sidebar.button("Reset to clean trend", on_click=reset_scenario, use_container_width=True)
 
 # ---- lock a scenario to compare against ----
@@ -181,13 +196,18 @@ if st.session_state.baseline:
     )
 
 # ---------------- forecasts ----------------
+# Churn/expansion now feed revenue: a compounding net-retention overlay on the
+# regression forecast, anchored so the slider defaults reproduce it exactly.
+_mult = SC.churn_multiplier(rev_churn, expansion, horizon)
 fc = M.forecast(mdl, horizon, np.full(horizon, mkt), np.full(horizon, price))
+fc["forecast_revenue"] = (fc["forecast_revenue"].astype(float) * _mult).round(0).astype(int)
 fc["month_dt"] = pd.PeriodIndex(fc["month"], freq="M").to_timestamp()
 
 base_fc = None
 if st.session_state.baseline:
     _b = st.session_state.baseline
     base_fc = M.forecast(mdl, horizon, np.full(horizon, _b["mkt"]), np.full(horizon, _b["price"]))
+    base_fc["forecast_revenue"] = (base_fc["forecast_revenue"].astype(float) * _mult).round(0).astype(int)
     base_fc["month_dt"] = pd.PeriodIndex(base_fc["month"], freq="M").to_timestamp()
 
 cur_mrr = int(df["revenue"].iloc[-1])
@@ -404,16 +424,9 @@ with tab_fin:
 # ================= SAAS METRICS TAB =================
 with tab_saas:
     st.caption("Unit economics and retention, derived from the same forecast. "
-               "Customer counts come straight from the forecast (MRR / ARPU); the "
-               "retention and expansion assumptions below are yours to set.")
-
-    sa1, sa2, sa3 = st.columns(3)
-    logo_churn = sa1.slider("Monthly logo churn (%)", 0.0, 5.0, 1.5, step=0.1, key="logo_churn",
-                            help="Share of customers that leave each month.") / 100
-    rev_churn = sa2.slider("Monthly gross $ churn (%)", 0.0, 5.0, 1.0, step=0.1, key="rev_churn",
-                           help="Revenue lost each month from the existing base (downgrades + churn).") / 100
-    expansion = sa3.slider("Monthly expansion (%)", 0.0, 5.0, 1.5, step=0.1, key="expansion",
-                           help="Upsell / seat growth each month on the existing base.") / 100
+               "Customer counts come straight from the forecast (MRR / ARPU). The retention "
+               "levers (logo churn, gross $ churn, expansion) now live in the **sidebar** "
+               "because they drive the revenue line too, not just these metrics.")
 
     start_rev = float(df["revenue"].iloc[-1])
     start_prc = float(df["avg_price"].iloc[-1])
@@ -478,9 +491,20 @@ with tab_ask:
             else:
                 st.error("Incorrect passcode.")
     else:
-        st.caption("Ask a plain-English question about the current numbers. The assistant is "
-                   "**grounded** - it answers only from the live figures on the other tabs, and says so "
-                   "when something isn't in the model. Read-only (Level 1).")
+        mode = st.radio(
+            "Mode", ["What-if agent (Level 2)", "Grounded Q&A (Level 1)"],
+            horizontal=True, key="ai_mode",
+            help="The agent SIMULATES scenarios with a tool and reports the impact. Grounded Q&A "
+                 "only reads the current numbers (cheaper, single call).")
+        agent_mode = mode.startswith("What-if")
+        if agent_mode:
+            st.caption("Ask a **what-if**. The agent calls a `run_scenario` tool - it changes the "
+                       "levers you name, re-runs the forecast, the 3-statement, and the unit economics, "
+                       "and answers from the numbers it got back. It can run several scenarios to compare. "
+                       "Read-only: it simulates, it never touches your live sliders.")
+        else:
+            st.caption("Ask about the current numbers. **Grounded** - answers only from the live figures "
+                       "on the other tabs, and says so when something isn't in the model (Level 1).")
 
         api_key = _get_api_key()
         if not api_key:
@@ -491,16 +515,23 @@ with tab_ask:
                 "stored in the code."
             )
 
-        examples = [
-            "If my forecast is off by the backtest error, what's the ARR range?",
-            "Is the current scenario cash-flow positive, and why?",
-            "Which driver moves revenue more, marketing or price?",
-        ]
+        if agent_mode:
+            examples = [
+                "What if churn rises 2 points - how far do ARR and NRR fall?",
+                "If I cut marketing 20%, what happens to ending ARR and the runway?",
+                "Raise ARPU to $60 - does the operating margin turn positive?",
+            ]
+        else:
+            examples = [
+                "If my forecast is off by the backtest error, what's the ARR range?",
+                "Is the current scenario cash-flow positive, and why?",
+                "Which driver moves revenue more, marketing or price?",
+            ]
         q = st.text_input("Your question", key="ai_q", placeholder=examples[0])
         st.caption("Try:  " + "   ·   ".join(f"“{e}”" for e in examples))
         asked = st.button("Ask", type="primary", disabled=not api_key)
 
-        if asked and q.strip():
+        if asked and q.strip() and not agent_mode:
             coef = dict(zip(mdl["cols"], mdl["reg"].coef_))
             runway_txt = f"{fin['runway']} months" if fin["runway"] is not None else "cash-flow positive (not burning)"
             payback_txt = f"{sm['avg_payback']:.1f} months" if sm["avg_payback"] is not None else "n/a"
@@ -548,11 +579,69 @@ SaaS metrics (current assumptions):
             except Exception as e:
                 st.session_state["ai_last"] = {"q": q.strip(), "a": None, "err": str(e), "meta": None}
 
+        if asked and q.strip() and agent_mode:
+            baseline_assumptions = {
+                "horizon": horizon, "marketing_spend": mkt, "price": price,
+                "gross_margin": gm, "opex_pct": opex_pct, "starting_cash": cash0,
+                "tax_rate": tax_rate,
+                "collect_c0": col0 / 100, "collect_c1": col1 / 100, "collect_c2": col2 / 100,
+                "logo_churn_m": logo_churn, "rev_churn_m": rev_churn, "expansion_m": expansion,
+            }
+            bs = SC.summary(SC.compute(mdl, df, baseline_assumptions))
+            runway_b = f"{bs['cash_runway_months']} mo" if bs["cash_runway_months"] is not None else "positive (not burning)"
+            payback_b = f"{bs['cac_payback_months']} mo" if bs["cac_payback_months"] is not None else "n/a"
+            baseline_text = f"""Current assumptions:
+- Horizon {horizon} mo; marketing ${mkt:,}/mo; ARPU ${price:.2f}
+- Gross margin {gm * 100:.0f}%; opex {opex_pct * 100:.0f}% of revenue; starting cash ${cash0:,}; tax {tax_rate * 100:.0f}%
+- Collections {col0}/{col1}/{col2}% (in-month/+1/+2; the rest in +3)
+- Logo churn {logo_churn * 100:.1f}%/mo; gross $ churn {rev_churn * 100:.1f}%/mo; expansion {expansion * 100:.1f}%/mo
+Current resulting metrics:
+- Ending MRR ${bs['ending_mrr']:,}; ending ARR ${bs['ending_arr']:,}
+- Operating margin {bs['operating_margin_pct']}%; net income (final month) ${bs['net_income_final_month']:,}
+- Ending A/R ${bs['ending_accounts_receivable']:,}; implied DSO {bs['implied_dso_days']:.0f} days
+- Cash runway {runway_b}; min cash over horizon ${bs['min_cash_over_horizon']:,}
+- NRR {bs['nrr_annual_pct']}%; logo retention {bs['logo_retention_annual_pct']}%; CAC payback {payback_b}; ending customers {bs['ending_customers']:,}
+Churn and expansion feed the revenue forecast (a compounding net-retention overlay anchored at the default assumptions)."""
+
+            def run_tool(name, tool_input):
+                if name != "run_scenario":
+                    return {"error": f"unknown tool: {name}"}
+                merged = dict(baseline_assumptions)
+                merged.update({k: v for k, v in tool_input.items() if k in SC.LEVERS and v is not None})
+                res = SC.compute(mdl, df, merged)
+                changed = {k: merged[k] for k in tool_input if k in SC.LEVERS}
+                return {"changed_from_baseline": changed, "results": SC.summary(res)}
+
+            try:
+                with st.spinner("Simulating scenarios..."):
+                    ans, meta, trace = AI.agent_answer(
+                        q.strip(), baseline_text, [SC.tool_schema()], run_tool, api_key)
+                st.session_state["ai_spend"] = st.session_state.get("ai_spend", 0.0) + meta["cost"]
+                st.session_state["ai_count"] = st.session_state.get("ai_count", 0) + 1
+                st.session_state["ai_last"] = {"q": q.strip(), "a": ans, "err": None, "meta": meta, "trace": trace}
+            except Exception as e:
+                st.session_state["ai_last"] = {"q": q.strip(), "a": None, "err": str(e), "meta": None, "trace": None}
+
         last = st.session_state.get("ai_last")
         if last:
             st.markdown(f"**Q:** {last['q']}")
             if last.get("a"):
                 st.markdown(last["a"])
+                tr = last.get("trace")
+                if tr:
+                    with st.expander(f"Scenarios the agent ran ({len(tr)})"):
+                        for i, step in enumerate(tr, 1):
+                            chg = step.get("input", {})
+                            st.markdown(f"**Run {i}** — changed: `{chg}`")
+                            res = step.get("result") or {}
+                            r = res.get("results") if isinstance(res, dict) else None
+                            if r:
+                                st.caption(
+                                    f"→ ending ARR ${r['ending_arr']:,} · op margin {r['operating_margin_pct']}% · "
+                                    f"NRR {r['nrr_annual_pct']}% · runway {r['cash_runway_months']} mo · "
+                                    f"DSO {r['implied_dso_days']:.0f}d · customers {r['ending_customers']:,}")
+                            elif isinstance(res, dict) and res.get("error"):
+                                st.caption(f"→ error: {res['error']}")
                 m = last.get("meta")
                 if m:
                     st.caption(
@@ -569,7 +658,10 @@ SaaS metrics (current assumptions):
                 "backtest, financials, SaaS metrics) and sends it to Claude with a strict instruction: "
                 "answer ONLY from these figures, cite the number, and say \"that's not in the model\" "
                 "otherwise. That keeps the AI narrating YOUR model instead of inventing finance - the "
-                "difference between a useful demo and a liability. This is Level 1 (read-only); Level 2 "
-                "would let it change an assumption and re-run the model."
+                "difference between a useful demo and a liability. That's **Level 1** (read-only). "
+                "**Level 2 (the what-if agent)** goes further: it's given a `run_scenario` tool and "
+                "actually changes assumptions, re-runs the forecast + 3-statement + unit economics, and "
+                "answers from the results - so it can tell you what happens if churn rises 2 points, not "
+                "just read today's number. Same deterministic model underneath; the AI just drives it."
             )
             st.caption(f"Model: {AI.MODEL}. Swap to claude-haiku-5-5 in ai.py for a cheaper, faster demo.")
