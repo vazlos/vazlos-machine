@@ -84,6 +84,27 @@ st.markdown(
     .sig-title i { font-style:italic; color:var(--cream); }
     .sig-sub { color:var(--muted); font-size:1.02rem; margin:.7rem 0 0; max-width:64ch; line-height:1.5; }
     .sig-rule { height:1px; background:linear-gradient(90deg,var(--gold),transparent); margin:1.1rem 0 .4rem; }
+
+    /* accounting-style statement table: pinned line-item column, right-aligned figures */
+    .stmt-wrap { overflow-x:auto; border:1px solid rgba(236,229,216,.09); border-radius:6px; max-width:100%; }
+    .stmt { border-collapse:separate; border-spacing:0; width:max-content; table-layout:fixed;
+            white-space:nowrap; color:var(--cream);
+            font-family:ui-monospace,'SF Mono','Cascadia Mono',Consolas,monospace; font-size:.8rem; }
+    .stmt thead th { position:sticky; top:0; width:8rem; background:var(--ink2); color:var(--muted); font-weight:500;
+            text-transform:uppercase; letter-spacing:.05em; font-size:.66rem; padding:.55rem .85rem;
+            text-align:right; border-bottom:1px solid rgba(236,229,216,.14); }
+    .stmt th.li { position:sticky; left:0; z-index:3; width:11rem; background:var(--ink2); text-align:left;
+            color:var(--cream); font-family:'Urbanist',sans-serif; font-weight:500; font-size:.82rem;
+            padding:.45rem 1rem .45rem .9rem; box-shadow:1px 0 0 rgba(236,229,216,.12); }
+    .stmt thead th.li-head { z-index:4; }
+    .stmt td.num { text-align:right; padding:.45rem .85rem; font-variant-numeric:tabular-nums; }
+    .stmt td.neg { color:#D98C8C; }
+    /* sticky first-column backgrounds must be OPAQUE or scrolled cells ghost through */
+    .stmt tbody tr:nth-child(even) td { background:rgba(236,229,216,.025); }
+    .stmt tbody tr:nth-child(even) th.li { background:#15242D; }
+    .stmt tbody tr:hover td { background:rgba(216,162,78,.09); }
+    .stmt tbody tr:hover th.li { background:#2A2A1E; }
+    .stmt tbody tr.total td, .stmt tbody tr.total th.li { border-top:1px solid rgba(236,229,216,.2); font-weight:600; }
     </style>
     """,
     unsafe_allow_html=True,
@@ -102,6 +123,52 @@ def abbr(x):
 
 def exact(x):
     return f"${float(x):,.0f}"
+
+
+# Proper line-item labels for the statements (keep acronyms upper-cased).
+STMT_LABELS = {
+    "revenue": "Revenue", "cogs": "COGS", "gross_profit": "Gross profit",
+    "opex": "Operating expense", "EBITDA": "EBITDA", "D&A": "D&A",
+    "operating_income": "Operating income", "tax": "Tax", "net_income": "Net income",
+    "cash": "Cash", "accounts_receivable": "Accounts receivable", "PP&E": "PP&E",
+    "total_assets": "Total assets", "paid_in_capital": "Paid-in capital",
+    "retained_earnings": "Retained earnings", "total_equity": "Total equity",
+    "balance_check": "Balance check", "change_in_AR": "Change in A/R",
+    "cash_from_ops": "Cash from operations", "capex": "Capex",
+    "net_change_in_cash": "Net change in cash", "ending_cash": "Ending cash",
+}
+# Subtotal / total rows get a rule above and bold weight, like a real statement.
+STMT_TOTALS = {"gross_profit", "operating_income", "net_income",
+               "total_assets", "total_equity", "net_change_in_cash"}
+
+
+def _acct(v):
+    """Accounting format: $1,234 for positives, ($1,234) for negatives, $0 for ~zero."""
+    v = float(v)
+    if abs(v) < 0.5:
+        return "$0"
+    s = f"${abs(v):,.0f}"
+    return f"({s})" if v < 0 else s
+
+
+def _statement_html(stmt_df):
+    """Render a statement as a pivoted accounting table: line items down the left,
+    months across the top, figures right-aligned, negatives in parentheses."""
+    t = stmt_df.set_index("month").T
+    months = [str(m) for m in t.columns]
+    heads = "".join(f"<th>{m}</th>" for m in months)
+    rows = ""
+    for name, row in t.iterrows():
+        label = STMT_LABELS.get(name, name.replace("_", " ").capitalize())
+        tr_cls = " class=\"total\"" if name in STMT_TOTALS else ""
+        tds = ""
+        for m in t.columns:
+            v = float(row[m])
+            tds += f'<td class="num{" neg" if v < 0 else ""}">{_acct(v)}</td>'
+        rows += f'<tr{tr_cls}><th class="li">{label}</th>{tds}</tr>'
+    return (f'<div class="stmt-wrap"><table class="stmt">'
+            f'<thead><tr><th class="li li-head">&nbsp;</th>{heads}</tr></thead>'
+            f'<tbody>{rows}</tbody></table></div>')
 
 
 # vazlos.com chart palette: cream = truth, gold = model, slate = reference
@@ -169,12 +236,14 @@ price = st.sidebar.slider("Average price / ARPU ($)", 44.0, 62.0, default_price,
 
 st.sidebar.markdown("**Retention** &nbsp;<span style='color:#87929A;font-size:.8em'>— now feeds revenue</span>",
                     unsafe_allow_html=True)
-logo_churn = st.sidebar.slider("Monthly logo churn (%)", 0.0, 5.0, 1.5, step=0.1, key="logo_churn",
-                               help="Share of customers that leave each month.") / 100
-rev_churn = st.sidebar.slider("Monthly gross $ churn (%)", 0.0, 5.0, 1.0, step=0.1, key="rev_churn",
+logo_churn = st.sidebar.slider("Monthly logo churn", 0.0, 5.0, 1.5, step=0.1, key="logo_churn",
+                               format="%.1f%%", help="Share of customers that leave each month.") / 100
+rev_churn = st.sidebar.slider("Monthly gross $ churn", 0.0, 5.0, 1.0, step=0.1, key="rev_churn",
+                              format="%.1f%%",
                               help="Revenue lost each month from the existing base. Now compounds against "
                                    "the revenue forecast, not just the SaaS metrics.") / 100
-expansion = st.sidebar.slider("Monthly expansion (%)", 0.0, 5.0, 1.5, step=0.1, key="expansion",
+expansion = st.sidebar.slider("Monthly expansion", 0.0, 5.0, 1.5, step=0.1, key="expansion",
+                              format="%.1f%%",
                               help="Upsell / seat growth each month on the existing base. Also feeds revenue.") / 100
 st.sidebar.caption("Move a lever; the forecast, the financials, and the unit economics update together. "
                    "Net churn (churn − expansion) compounds against the revenue base over the horizon.")
@@ -398,11 +467,10 @@ with tab_fin:
     which = st.radio("Statement", ["Income statement", "Balance sheet", "Cash flow"],
                      horizontal=True, key="stmt")
     stmt = {"Income statement": inc_df, "Balance sheet": bal_df, "Cash flow": cf_df}[which]
-    disp = stmt.copy()
-    for c in disp.columns:
-        if c != "month":
-            disp[c] = disp[c].map(lambda v: f"${v:,.0f}")
-    st.dataframe(disp, use_container_width=True, hide_index=True)
+    st.markdown(_statement_html(stmt), unsafe_allow_html=True)
+    st.caption("Line items down the left, months reading left to right — scroll horizontally through time. "
+               "The line-item column stays pinned; negatives read in parentheses (accounting style), "
+               "figures right-aligned.")
 
     with st.expander("How A/R and the three statements link"):
         st.write(
