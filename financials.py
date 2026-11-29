@@ -98,3 +98,129 @@ def saas_metrics(fc_df, gross_margin, logo_churn_m, rev_churn_m, expansion_m,
         "ending_new_logos": int(round(new_logos[-1])),
     }
     return cust_df, metrics
+
+
+# ---------------------------------------------------------------------------
+# A complete, linked 3-statement model (Income Statement -> Balance Sheet ->
+# Cash Flow), driven by the forecast. The star is A/R: revenue is recognized
+# when billed, but cash only arrives as it's COLLECTED, and the gap sits in A/R.
+# A/R is modeled with a COLLECTION (aging) CURVE - what share of a month's
+# billings is collected in-month, +1, +2, +3 - which is the "running average of
+# the aging" approach, and it produces an implied DSO. The change in A/R is the
+# bridge from net income to operating cash on the cash-flow statement.
+#
+# It balances BY CONSTRUCTION every month (Assets = Liabilities + Equity):
+# cash is the cash-flow plug, retained earnings accumulate net income, and the
+# double-entry identities make Delta-Assets = Delta-Equity = net income.
+# ---------------------------------------------------------------------------
+def three_statement(fc_df, hist_rev, gross_margin, opex_pct, starting_cash,
+                    collect_curve, tax_rate,
+                    capex_pct=0.03, dep_life_months=36, ppe_open=500_000):
+    """fc_df: columns month, forecast_revenue. hist_rev: the last >=3 ACTUAL monthly
+    revenues (chronological, most recent last) - seeds A/R and collections.
+    collect_curve: (c0, c1, c2) collection shares; c3 (collected in +3) is the
+    remainder, clamped so the four sum to 1. Returns (income_df, balance_df,
+    cashflow_df, metrics)."""
+    rev = fc_df["forecast_revenue"].astype(float).values
+    H = len(rev)
+    months = fc_df["month"].values
+
+    # --- normalize the collection curve so c0+c1+c2+c3 == 1 ---
+    c0, c1, c2 = (max(0.0, float(x)) for x in collect_curve)
+    head = c0 + c1 + c2
+    if head > 1.0:                      # collects too fast - scale back into 100%
+        c0, c1, c2, head = c0 / head, c1 / head, c2 / head, 1.0
+    c3 = 1.0 - head                     # the rest lands in month +3
+    curve = [c0, c1, c2, c3]
+
+    # prior 3 actual months (oldest..newest) for collecting pre-forecast billings
+    pr = list(hist_rev[-3:])
+    while len(pr) < 3:
+        pr = [pr[0]] + pr               # pad if history is short
+    r_m1, r_m2, r_m3 = pr[2], pr[1], pr[0]   # last, 2nd-last, 3rd-last actual
+
+    # opening A/R = the still-uncollected portion of the last 3 actual billings
+    ar_open = r_m1 * (1 - c0) + r_m2 * (1 - c0 - c1) + r_m3 * (1 - c0 - c1 - c2)
+
+    # full revenue path with the 3 priors in front, so month i can look back 3
+    R = [r_m3, r_m2, r_m1] + list(rev)   # index offset of 3
+
+    paid_in = starting_cash + ar_open + ppe_open   # opening equity = opening assets
+
+    inc, bal, cf = [], [], []
+    ar_prev, cash_prev, ppe_prev, re_prev = ar_open, float(starting_cash), float(ppe_open), 0.0
+    for i in range(H):
+        rv = rev[i]
+        # --- income statement ---
+        cogs = rv * (1 - gross_margin)
+        gross = rv * gross_margin
+        cash_opex = rv * opex_pct
+        ebitda = gross - cash_opex
+        dep = ppe_prev / dep_life_months
+        ebit = ebitda - dep
+        tax = tax_rate * ebit if ebit > 0 else 0.0
+        ni = ebit - tax
+
+        # --- A/R via the collection curve ---
+        j = i + 3
+        collections = (curve[0] * R[j] + curve[1] * R[j - 1]
+                       + curve[2] * R[j - 2] + curve[3] * R[j - 3])
+        d_ar = rv - collections          # billings minus collections = change in A/R
+        ar = ar_prev + d_ar
+
+        # --- PP&E roll (declining-balance depreciation, no vintage tracking) ---
+        capex = capex_pct * rv
+        ppe = ppe_prev + capex - dep
+
+        # --- cash flow statement ---
+        cfo = ni + dep - d_ar            # add back non-cash dep, less the A/R build
+        cfi = -capex
+        d_cash = cfo + cfi               # no financing after the opening injection
+        cash = cash_prev + d_cash
+
+        # --- balance sheet ---
+        re = re_prev + ni
+        assets = cash + ar + ppe
+        equity = paid_in + re            # no liabilities in v1 (A/P + deferred rev are next)
+        check = assets - equity          # ~0 by construction
+
+        dso = ar / rv * (365.0 / 12.0) if rv else 0.0
+
+        inc.append({"month": months[i], "revenue": rv, "cogs": cogs, "gross_profit": gross,
+                    "opex": cash_opex, "EBITDA": ebitda, "D&A": dep, "operating_income": ebit,
+                    "tax": tax, "net_income": ni})
+        bal.append({"month": months[i], "cash": cash, "accounts_receivable": ar, "PP&E": ppe,
+                    "total_assets": assets, "paid_in_capital": paid_in, "retained_earnings": re,
+                    "total_equity": equity, "balance_check": check})
+        cf.append({"month": months[i], "net_income": ni, "D&A": dep, "change_in_AR": -d_ar,
+                   "cash_from_ops": cfo, "capex": -capex, "net_change_in_cash": d_cash,
+                   "ending_cash": cash})
+
+        ar_prev, cash_prev, ppe_prev, re_prev = ar, cash, ppe, re
+
+    income = pd.DataFrame(inc)
+    balance = pd.DataFrame(bal)
+    cashflow = pd.DataFrame(cf)
+
+    d_cash_arr = cashflow["net_change_in_cash"].values
+    avg_burn = -d_cash_arr.mean() if d_cash_arr.mean() < 0 else 0.0
+    runway = int(starting_cash / avg_burn) if avg_burn > 0 else None
+    dso_series = balance["accounts_receivable"].values / rev * (365.0 / 12.0)
+
+    metrics = {
+        "ending_arr": int(rev[-1] * 12),
+        "gross_margin": gross_margin,
+        "op_margin": float(income["operating_income"].iloc[-1] / rev[-1]) if rev[-1] else 0.0,
+        "monthly_oi": int(income["operating_income"].iloc[-1]),
+        "net_income": int(income["net_income"].iloc[-1]),
+        "ending_ar": int(balance["accounts_receivable"].iloc[-1]),
+        "ending_dso": float(dso_series[-1]),
+        "avg_dso": float(dso_series.mean()),
+        "curve": [round(x, 3) for x in curve],
+        "runway": runway,
+        "burn": int(avg_burn),
+        "min_cash": int(balance["cash"].min()),
+        "max_imbalance": float(np.abs(balance["balance_check"].values).max()),
+        "balanced": bool(np.abs(balance["balance_check"].values).max() < 1.0),
+    }
+    return income, balance, cashflow, metrics

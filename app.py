@@ -309,48 +309,97 @@ with tab_fc:
 
 # ================= FINANCIALS TAB =================
 with tab_fin:
-    st.caption("A P&L, cash runway, and metrics derived from the forecast and the assumptions below. "
-               "Move the scenario sliders and these move too.")
+    st.caption("A complete, linked 3-statement - income statement, balance sheet, and cash flow - "
+               "built off the forecast. Revenue is booked when billed but reaches cash only as it's "
+               "COLLECTED; the gap sits in Accounts Receivable, modeled from a collection (aging) curve. "
+               "Move any assumption and all three statements move together.")
+
     fa1, fa2, fa3 = st.columns(3)
     gm = fa1.slider("Gross margin (%)", 50, 90, 76, key="gm") / 100
     opex_pct = fa2.slider("Opex (% of revenue)", 40, 140, 92, key="opex") / 100
     cash0 = fa3.number_input("Starting cash ($)", 0, 50_000_000, 2_000_000, step=250_000, key="cash0")
 
-    pl, fin = F.build(fc, gm, opex_pct, cash0)
+    st.caption("**Collections & tax** - how fast billed revenue turns into cash (your A/R driver), and the tax rate.")
+    wa1, wa2, wa3, wa4 = st.columns(4)
+    col0 = wa1.slider("Collected in-month (%)", 0, 100, 25, key="col0")
+    col1 = wa2.slider("Collected +1 month (%)", 0, 100, 35, key="col1")
+    col2 = wa3.slider("Collected +2 months (%)", 0, 100, 25, key="col2")
+    tax_rate = wa4.slider("Tax rate (%)", 0, 40, 21, key="tax") / 100
+    rest = max(0, 100 - col0 - col1 - col2)
+    st.caption(f"Remaining **{rest}%** collected in month +3 (auto-balanced to 100%). "
+               "Collect slower and more cash sits in A/R, so the implied DSO rises.")
+
+    inc_df, bal_df, cf_df, fin = F.three_statement(
+        fc, df["revenue"].values, gm, opex_pct, cash0,
+        collect_curve=(col0 / 100, col1 / 100, col2 / 100), tax_rate=tax_rate)
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Forecast ending ARR", abbr(fin["ending_arr"]), help=f"Exact: {exact(fin['ending_arr'])}")
-    m2.metric("Gross margin", f"{fin['gross_margin'] * 100:.0f}%")
-    m3.metric("Operating margin", f"{fin['op_margin'] * 100:.0f}%",
+    m2.metric("Operating margin", f"{fin['op_margin'] * 100:.0f}%",
               help=f"Ending monthly operating income: {exact(fin['monthly_oi'])}")
+    m3.metric("Implied DSO", f"{fin['ending_dso']:.0f} days",
+              help=f"Days sales outstanding implied by the collection curve. Ending A/R {exact(fin['ending_ar'])}.")
     if fin["runway"] is not None:
         m4.metric("Cash runway", f"{fin['runway']} mo",
-                  help=f"At ~{abbr(fin['burn'])}/mo average burn, from {exact(cash0)} starting cash")
+                  help=f"At ~{abbr(fin['burn'])}/mo net cash burn, from {exact(cash0)} starting cash")
     else:
-        m4.metric("Cash runway", "Cash-flow +", help="Operating income is positive on average; not burning.")
+        m4.metric("Cash runway", "Cash-flow +", help="Net cash flow is positive on average; not burning.")
 
-    cash_df = pl[["month", "cash"]].copy()
-    cash_df["month_dt"] = pd.PeriodIndex(cash_df["month"], freq="M").to_timestamp()
+    if fin["balanced"]:
+        st.caption(f"**✓ Balance sheet ties out every month** - Assets = Liabilities + Equity "
+                   f"(max difference ${fin['max_imbalance']:.2f}).")
+    else:
+        st.error(f"Balance sheet off by up to ${fin['max_imbalance']:,.0f} - check the model.")
+
+    dt = pd.PeriodIndex(bal_df["month"], freq="M").to_timestamp()
+    cash_df = pd.DataFrame({"month_dt": dt, "cash": bal_df["cash"].values})
+    ar_df = pd.DataFrame({"month_dt": dt, "ar": bal_df["accounts_receivable"].values,
+                          "dso": bal_df["accounts_receivable"].values / inc_df["revenue"].values * (365 / 12)})
+    cc1, cc2 = st.columns(2)
     cash_chart = (
-        alt.Chart(cash_df)
-        .mark_area(opacity=0.30, color=GOLD, line={"color": GOLD})
-        .encode(
-            x=alt.X("month_dt:T", title="Month"),
-            y=alt.Y("cash:Q", title="Cash balance", axis=alt.Axis(format="$~s")),
-            tooltip=[alt.Tooltip("month_dt:T", title="Month", format="%b %Y"),
-                     alt.Tooltip("cash:Q", title="Cash", format="$,.0f")],
-        )
-        .properties(height=240)
-    )
-    st.altair_chart(_style(cash_chart), use_container_width=True, theme=None)
+        alt.Chart(cash_df).mark_area(opacity=0.30, color=GOLD, line={"color": GOLD})
+        .encode(x=alt.X("month_dt:T", title="Month"),
+                y=alt.Y("cash:Q", title="Cash balance", axis=alt.Axis(format="$~s")),
+                tooltip=[alt.Tooltip("month_dt:T", title="Month", format="%b %Y"),
+                         alt.Tooltip("cash:Q", title="Cash", format="$,.0f")])
+        .properties(height=240))
+    ar_chart = (
+        alt.Chart(ar_df).mark_line(color=CREAM, size=2, point=alt.OverlayMarkDef(color=GOLD, size=24))
+        .encode(x=alt.X("month_dt:T", title="Month"),
+                y=alt.Y("ar:Q", title="Accounts receivable", axis=alt.Axis(format="$~s"),
+                        scale=alt.Scale(zero=False)),
+                tooltip=[alt.Tooltip("month_dt:T", title="Month", format="%b %Y"),
+                         alt.Tooltip("ar:Q", title="A/R", format="$,.0f"),
+                         alt.Tooltip("dso:Q", title="Implied DSO (days)", format=".0f")])
+        .properties(height=240))
+    cc1.altair_chart(_style(cash_chart), use_container_width=True, theme=None)
+    cc2.altair_chart(_style(ar_chart), use_container_width=True, theme=None)
 
-    st.caption("Monthly P&L")
-    show = pl.copy()
-    for col in ["revenue", "cogs", "gross_profit", "opex", "operating_income", "cash"]:
-        show[col] = show[col].map(lambda v: f"${v:,}")
-    show = show.rename(columns={"cogs": "COGS", "gross_profit": "gross profit",
-                                "operating_income": "operating income"})
-    st.dataframe(show, use_container_width=True, hide_index=True)
+    which = st.radio("Statement", ["Income statement", "Balance sheet", "Cash flow"],
+                     horizontal=True, key="stmt")
+    stmt = {"Income statement": inc_df, "Balance sheet": bal_df, "Cash flow": cf_df}[which]
+    disp = stmt.copy()
+    for c in disp.columns:
+        if c != "month":
+            disp[c] = disp[c].map(lambda v: f"${v:,.0f}")
+    st.dataframe(disp, use_container_width=True, hide_index=True)
+
+    with st.expander("How A/R and the three statements link"):
+        st.write(
+            "**A/R (the driver):** revenue is booked when billed, but cash arrives only as it's collected. "
+            "The collection curve sets what share of a month's billings lands in-month, +1, +2, +3; whatever "
+            "hasn't been collected is the A/R balance. That curve is the 'running average of the aging' - you "
+            "re-tune it as real collections come in. The implied **DSO** falls straight out of it."
+        )
+        st.write(
+            "**The link:** on the cash-flow statement the **change in A/R** bridges net income to operating cash "
+            "- a growing A/R is revenue you've earned but not yet received, so it's subtracted. Net income also "
+            "flows into retained earnings on the balance sheet, and cash is the cash-flow plug - so all three "
+            "statements tie out to the penny every month (Assets = Liabilities + Equity)."
+        )
+        st.caption("v1 simplifications: D&A is declining-balance on a small PP&E base (capex ~3% of revenue, "
+                   "36-month life); no debt; other expenses paid in cash. Accounts payable and deferred revenue "
+                   "are the next working-capital items to add.")
 
 # ================= SAAS METRICS TAB =================
 with tab_saas:
@@ -476,10 +525,12 @@ Learned drivers:
 - Marketing: about ${coef['mkt_lag']:.2f} of revenue per $1 of spend, one month later
 - Price: about ${coef['price']:.0f} of revenue per $1 of ARPU
 
-Financials (current assumptions):
+Financials (current assumptions; full linked 3-statement, balances every month):
 - Gross margin: {gm * 100:.0f}%
 - Opex: {opex_pct * 100:.0f}% of revenue
 - Operating margin (final month): {fin['op_margin'] * 100:.0f}%
+- Net income (final month): ${fin['net_income']:,}
+- Accounts receivable (ending): ${fin['ending_ar']:,}, an implied DSO of {fin['ending_dso']:.0f} days (modeled from a collection/aging curve {fin['curve']} = share collected in-month, +1, +2, +3)
 - Cash runway: {runway_txt}
 - Starting cash: ${cash0:,}
 
