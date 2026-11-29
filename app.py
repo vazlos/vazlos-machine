@@ -404,16 +404,16 @@ with tab_fin:
                "Move any assumption and all three statements move together.")
 
     fa1, fa2, fa3 = st.columns(3)
-    gm = fa1.slider("Gross margin (%)", 50, 90, 76, key="gm") / 100
-    opex_pct = fa2.slider("Opex (% of revenue)", 40, 140, 92, key="opex") / 100
+    gm = fa1.slider("Gross margin", 50, 90, 76, key="gm", format="%d%%") / 100
+    opex_pct = fa2.slider("Opex (of revenue)", 40, 140, 92, key="opex", format="%d%%") / 100
     cash0 = fa3.number_input("Starting cash ($)", 0, 50_000_000, 2_000_000, step=250_000, key="cash0")
 
     st.caption("**Collections & tax** - how fast billed revenue turns into cash (your A/R driver), and the tax rate.")
     wa1, wa2, wa3, wa4 = st.columns(4)
-    col0 = wa1.slider("Collected in-month (%)", 0, 100, 25, key="col0")
-    col1 = wa2.slider("Collected +1 month (%)", 0, 100, 35, key="col1")
-    col2 = wa3.slider("Collected +2 months (%)", 0, 100, 25, key="col2")
-    tax_rate = wa4.slider("Tax rate (%)", 0, 40, 21, key="tax") / 100
+    col0 = wa1.slider("Collected in-month", 0, 100, 25, key="col0", format="%d%%")
+    col1 = wa2.slider("Collected +1 month", 0, 100, 35, key="col1", format="%d%%")
+    col2 = wa3.slider("Collected +2 months", 0, 100, 25, key="col2", format="%d%%")
+    tax_rate = wa4.slider("Tax rate", 0, 40, 21, key="tax", format="%d%%") / 100
     rest = max(0, 100 - col0 - col1 - col2)
     st.caption(f"Remaining **{rest}%** collected in month +3 (auto-balanced to 100%). "
                "Collect slower and more cash sits in A/R, so the implied DSO rises.")
